@@ -2,6 +2,7 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { specHandover } from "./h3_handover.js";
 import { LiveClip, tlPlayerBar } from "./h3_player.js";
+import { openMediaBrowser } from "./h3_media_browser.js";
 // drop-resolution helpers shared with the loader drop handler -- same
 // trust rules for drops into the timeline strip (in-place when the
 // content already lives in output, upload to dropped/ otherwise)
@@ -3247,7 +3248,7 @@ app.registerExtension({
                 return b;
             };
             const addBtn = mkBtn("+ add",
-                "Add a clip to the end of the timeline (opens a menu)");
+                "Add a clip to the end of the timeline (opens the media browser)");
             const editBtn = mkBtn("✎",
                 "Edit the sequence as text (one clip per line; '# ' "
                 + "comments; ' @ N' forces a clip to enter at frame N)");
@@ -5206,82 +5207,54 @@ app.registerExtension({
                 lines.splice(at, 0, moved);
                 setSequence(lines.join("\n"));
             }
-            // + add: popup MENU of the scoped clip list (the dropdown
-            // row is gone); click appends to the sequence end
-            let addMenu = null;
-            function closeAddMenu() {
-                addMenu?.remove();
-                addMenu = null;
-            }
+            // + add: the media browser over the scoped clip list; a pick
+            // appends to the sequence end
+            const pickerValues = () =>
+                Array.from(picker.options).map((o) => o.value);
             function openAddMenu() {
-                if (addMenu) {
-                    closeAddMenu();
-                    return;
-                }
-                const pop = document.createElement("div");
-                addMenu = pop;
-                Object.assign(pop.style, {
-                    position: "absolute", zIndex: "11",
-                    right: "8px", minWidth: "220px", maxWidth: "75%",
-                    top: (header.offsetTop + header.offsetHeight + 4)
-                        + "px",
-                    maxHeight: "190px", overflowY: "auto",
-                    background: PAL.rest, color: PAL.text,
-                    border: "1px solid " + PAL.edge,
-                    borderRadius: "5px", padding: "4px",
-                    font: "11px sans-serif",
-                    boxShadow: "0 4px 14px rgba(0,0,0,0.45)",
-                });
-                pop.addEventListener("click",
-                    (ev) => ev.stopPropagation());
                 // base_folder may be wired, and a wired value changes
                 // without firing the widget callback that normally
                 // re-filters. Re-scope on open rather than trusting
                 // whatever the folder was when this node was built.
                 populatePicker();
-                const fill = () => {
-                    pop.replaceChildren();
-                    const values = Array.from(picker.options)
-                        .map((o) => o.value);
-                    if (!values.length) {
-                        const n = document.createElement("div");
-                        n.textContent = "no clips in scope";
-                        n.style.color = PAL.sub;
-                        n.style.padding = "3px 5px";
-                        pop.appendChild(n);
-                    }
-                    for (const v of values) {
-                        const it = document.createElement("div");
-                        it.textContent = v;
-                        it.title = v;
-                        Object.assign(it.style, {
-                            padding: "3px 5px", borderRadius: "3px",
-                            cursor: "pointer", whiteSpace: "nowrap",
-                            overflow: "hidden", textOverflow: "ellipsis",
-                        });
-                        it.addEventListener("mouseenter", () =>
-                            it.style.background = PAL.active);
-                        it.addEventListener("mouseleave", () =>
-                            it.style.background = "none");
-                        it.addEventListener("click", () => {
-                            const text =
-                                String(seqWidget.value || "").trimEnd();
-                            setSequence(text ? text + "\n" + v : v);
-                            closeAddMenu();
-                        });
-                        pop.appendChild(it);
-                    }
-                };
-                fill();
-                // the cached list itself may be stale too (takes saved
-                // since page load): rescan in the background and re-fill
-                // this same menu if it is still the open one
-                void rescanPickerClips().then(() => {
-                    if (addMenu === pop) fill();
-                }, () => {});
-                container.appendChild(pop);
-                setTimeout(() => document.addEventListener(
-                    "click", closeAddMenu, { once: true }), 0);
+                // no folder = no scope: the whole output tree is
+                // thousands of clips, too many to browse
+                const folder = folderValue();
+                openMediaBrowser({
+                    title: "Add a clip",
+                    folder,
+                    clips: folder ? pickerValues() : [],
+                    emptyText: folder ? null : folderUnreadable
+                        ? "base_folder is wired from something this node "
+                          + "cannot read. Type the folder in to browse it."
+                        : "Set base_folder to browse its clips.",
+                    // the cached list itself may be stale too (takes
+                    // saved since page load)
+                    refresh: folder
+                        ? () => rescanPickerClips().then(pickerValues)
+                        : null,
+                    onPick: (v) => {
+                        const text = String(seqWidget.value || "").trimEnd();
+                        setSequence(text ? text + "\n" + v : v);
+                    },
+                    inUse: (v) =>
+                        lastEntries.filter((e) => e.clip === v).length,
+                    // as the Result Preview's delete, minus forget(): that
+                    // also takes the clip out of the sequence, and a cut
+                    // being worked on is left for the user to fix
+                    onDeleted: (v) => {
+                        tlMetaCache.delete(v);
+                        tlFramesCache.delete(v);
+                        allPickerClips = allPickerClips.filter(
+                            (c) => c !== v);
+                        populatePicker();
+                        void refresh();
+                    },
+                    palette: PAL,
+                    videoURL: viewURL,
+                    sidecarMeta: readSidecarMeta,
+                    metaTitle: mctxTooltip,
+                });
             }
             addBtn.addEventListener("click", (ev) => {
                 ev.stopPropagation();

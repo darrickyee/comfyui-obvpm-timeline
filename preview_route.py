@@ -12,6 +12,11 @@ POST /obvpm/h3/export  {"sequence", "crf", "base_folder",
                         "export_filename_prefix": "full"}
 ->  {"path": "<output-relative path of the written MP4>", "cached"}
 
+GET /obvpm/h3/thumb?clip=<output-relative path>&folder=<base_folder>
+->  a JPEG of the clip's middle frame, kept in <base_folder>/.thumbs
+POST /obvpm/h3/thumbs/prune {"folder"}  ->  {"removed": n}
+POST /obvpm/h3/thumbs/clear {"folder"}  ->  {"cleared": bool}
+
 The timeline widget plays the preview as ONE continuous stream -- the
 only way a preview can be truly gapless (two <video> elements can never
 be sample-locked). For all-copyable sequences this is a packet copy,
@@ -1319,6 +1324,112 @@ def plain_clip_meta(clip, identity=True):
     return meta
 
 
+# Thumbnails decode a frame each, and a media browser opening on a big
+# project folder asks for dozens at once: two at a time keeps a render
+# running beside it from stalling.
+_THUMB_SLOTS = threading.BoundedSemaphore(2)
+THUMBS = ".thumbs"
+THUMB_WIDTH = 256
+
+
+def _thumbs_dir(folder):
+    """(output root, <output>/<folder>, its .thumbs folder) for a project
+    folder. A dot-folder: core's asset scanner skips hidden names, so the
+    JPEGs never turn up as assets."""
+    root = os.path.abspath(folder_paths.get_output_directory())
+    folder = str(folder or "").strip().replace("\\", "/").strip("/")
+    if not folder:
+        raise ValueError("obvpm.h3: thumbnails need a base_folder")
+    base = os.path.abspath(os.path.join(root, folder))
+    if base == root or os.path.commonpath([root, base]) != root:
+        raise ValueError("obvpm.h3: %s escapes the output folder" % folder)
+    return root, base, os.path.join(base, THUMBS)
+
+
+def _thumb_path(clip, folder):
+    """Where a clip's thumbnail lives: <folder>/.thumbs/<the clip's path
+    below folder>.jpg, so one is easy to find, delete and prune by name."""
+    _root, base, thumbs = _thumbs_dir(folder)
+    from . import nodes_load
+    path = nodes_load.resolve_clip_path(clip)
+    if os.path.commonpath([base, path]) != base:
+        raise ValueError("obvpm.h3: %s is not under %s" % (clip, folder))
+    out = os.path.join(thumbs, os.path.relpath(path, base) + ".jpg")
+    if os.path.commonpath([thumbs, out]) != thumbs:
+        raise ValueError("obvpm.h3: %s is not under %s" % (clip, folder))
+    return path, out
+
+
+def _thumb_fresh(out, path):
+    return (os.path.isfile(out)
+            and os.stat(out).st_mtime_ns >= os.stat(path).st_mtime_ns)
+
+
+def clip_thumbnail(clip, folder):
+    """Path of a JPEG of the frame near the middle of an output clip.
+
+    The middle, not frame 0: an extend take opens on its parent's tail, so
+    first frames make a chain of takes look identical. Kept under the
+    project's .thumbs and remade when the video is newer than it, so a
+    take re-saved under the same name gets a fresh thumbnail.
+    """
+    import av
+    path, out = _thumb_path(clip, folder)
+    if _thumb_fresh(out, path):
+        return out
+    with _THUMB_SLOTS:
+        if _thumb_fresh(out, path):     # made while this one waited
+            return out
+        with av.open(path) as c:
+            stream = c.streams.video[0]
+            stream.thread_type = "AUTO"
+            if c.duration:
+                c.seek(c.duration // 2)     # the keyframe at or before it
+            frame = next(c.decode(stream), None)
+            if frame is None:
+                raise ValueError("%s has no video frame" % clip)
+            image = frame.to_image()
+        image.thumbnail((THUMB_WIDTH, THUMB_WIDTH))
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        part = "%s.%d.part" % (out, threading.get_ident())
+        image.save(part, "JPEG", quality=82)
+        os.replace(part, out)
+    return out
+
+
+def prune_thumbs(folder):
+    """Remove thumbnails whose video is gone (deleted or renamed outside
+    the browser), and the folders that leaves empty. Returns how many."""
+    _root, base, thumbs = _thumbs_dir(folder)
+    removed = 0
+    for dirpath, _dirnames, filenames in os.walk(thumbs, topdown=False):
+        for f in filenames:
+            if not f.endswith(".jpg"):
+                continue
+            jpg = os.path.join(dirpath, f)
+            video = os.path.join(base, os.path.relpath(jpg, thumbs)[:-4])
+            if not os.path.isfile(video):
+                os.remove(jpg)
+                removed += 1
+        if dirpath != thumbs and not os.listdir(dirpath):
+            os.rmdir(dirpath)
+    if removed:
+        _LOG.info("obvpm.h3: pruned %d orphaned thumbnail(s) in %s",
+                  removed, thumbs)
+    return removed
+
+
+def clear_thumbs(folder):
+    """Delete a project's whole .thumbs folder; every one is remade on
+    demand. Returns whether there was one."""
+    _root, _base, thumbs = _thumbs_dir(folder)
+    if os.path.islink(thumbs) or not os.path.isdir(thumbs):
+        return False
+    shutil.rmtree(thumbs)
+    _LOG.info("obvpm.h3: cleared %s", thumbs)
+    return True
+
+
 def video_workflow(path):
     """The workflow embedded in a video, for clips with no mctx sidecar.
 
@@ -1338,31 +1449,40 @@ def video_workflow(path):
     return read_video_workflow(ap)
 
 
-def delete_take(path):
+def delete_take(path, folder=None, dry_run=False):
     """Delete a take and everything filed under its name.
 
-    Exists for the Result Preview's delete button: rejecting a take
-    right where its measured seam verdict appeared. Removes the MP4,
-    its mctx sidecar and its conditioning cache (.cond.safetensors) --
-    per-take files that would otherwise sit orphaned, or worse, get
-    adopted by the NEXT take when the save counter reuses the freed
-    number. Returns the output-relative names removed.
+    For the Result Preview's delete button (rejecting a take right where
+    its measured seam verdict appeared) and the Timeline's media browser.
+    Removes the video, its mctx sidecar and its conditioning cache
+    (.cond.safetensors) -- per-take files that would otherwise sit
+    orphaned, or worse, get adopted by the NEXT take when the save
+    counter reuses the freed number -- and, given the browser's
+    base_folder, its thumbnail. Returns the output-relative names
+    removed; `dry_run` only names them, for the browser's confirmation.
     """
+    from . import nodes_load
     root = os.path.abspath(folder_paths.get_output_directory())
     ap = os.path.abspath(os.path.join(root, str(path or "").strip()))
     if os.path.commonpath([root, ap]) != root:
         raise ValueError("delete_take: %r escapes the output folder"
                          % path)
-    if not ap.lower().endswith(".mp4"):
-        raise ValueError("delete_take: only takes (.mp4) can be deleted")
+    if not ap.lower().endswith(nodes_load._VIDEO_EXTS):
+        raise ValueError("delete_take: only videos (%s) can be deleted"
+                         % " ".join(nodes_load._VIDEO_EXTS))
     if not os.path.isfile(ap):
         raise ValueError("delete_take: not found: %r" % path)
+    files = [ap, mctx.sidecar_path(ap), condstore.cond_path(ap)]
+    if folder:
+        files.append(_thumb_path(path, folder)[1])
     removed = []
-    for f in (ap, mctx.sidecar_path(ap), condstore.cond_path(ap)):
+    for f in files:
         if os.path.isfile(f):
-            os.remove(f)
+            if not dry_run:
+                os.remove(f)
             removed.append(os.path.relpath(f, root).replace(os.sep, "/"))
-    _LOG.info("obvpm.h3: deleted take %s", ", ".join(removed))
+    if not dry_run:
+        _LOG.info("obvpm.h3: deleted take %s", ", ".join(removed))
     return removed
 
 
@@ -1508,6 +1628,45 @@ def register():
             _LOG.info("obvpm.h3: clip_meta failed: %s", exc)
             return web.json_response({"error": str(exc)}, status=400)
 
+    # GET so an <img> can point at it. no-cache + FileResponse's ETag: the
+    # URL stays the same when a take is re-saved under its name, so the
+    # browser revalidates (a cheap 304) instead of showing the old frame.
+    @PromptServer.instance.routes.get("/obvpm/h3/thumb")
+    async def _thumb(request):
+        import asyncio
+        try:
+            path = await asyncio.to_thread(
+                clip_thumbnail, str(request.query.get("clip", "")),
+                str(request.query.get("folder", "")))
+        except Exception as exc:
+            _LOG.info("obvpm.h3: thumb failed: %s", exc)
+            return web.Response(status=404)
+        return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+    @PromptServer.instance.routes.post("/obvpm/h3/thumbs/prune")
+    async def _thumbs_prune(request):
+        import asyncio
+        try:
+            data = await request.json()
+            removed = await asyncio.to_thread(
+                prune_thumbs, str(data.get("folder", "")))
+            return web.json_response({"removed": removed})
+        except Exception as exc:
+            _LOG.info("obvpm.h3: thumbs/prune failed: %s", exc)
+            return web.json_response({"error": str(exc)}, status=400)
+
+    @PromptServer.instance.routes.post("/obvpm/h3/thumbs/clear")
+    async def _thumbs_clear(request):
+        import asyncio
+        try:
+            data = await request.json()
+            cleared = await asyncio.to_thread(
+                clear_thumbs, str(data.get("folder", "")))
+            return web.json_response({"cleared": cleared})
+        except Exception as exc:
+            _LOG.info("obvpm.h3: thumbs/clear failed: %s", exc)
+            return web.json_response({"error": str(exc)}, status=400)
+
     # A Result Preview opening with nothing from this session: the newest
     # take its Save node writes (nodes_result.latest_result).
     @PromptServer.instance.routes.post("/obvpm/h3/latest_result")
@@ -1529,7 +1688,8 @@ def register():
         try:
             data = await request.json()
             removed = await asyncio.to_thread(
-                delete_take, str(data.get("path", "")))
+                delete_take, str(data.get("path", "")),
+                data.get("folder") or None, data.get("dry_run") is True)
             return web.json_response({"removed": removed})
         except Exception as exc:
             _LOG.exception("obvpm.h3: delete_take failed: %s: %s",
@@ -1540,4 +1700,4 @@ def register():
               "(/obvpm/h3/preview_cut, /obvpm/h3/export, "
               "/obvpm/h3/delete_take, /obvpm/h3/latest_result, "
               "/obvpm/h3/video_workflow, "
-              "/obvpm/h3/seam_levels, /obvpm/h3/clip_meta)")
+              "/obvpm/h3/seam_levels, /obvpm/h3/clip_meta, /obvpm/h3/thumb, /obvpm/h3/thumbs/*)")
